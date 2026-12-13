@@ -83,6 +83,7 @@ async function connectWebSocket() {
   ws.onerror = () => {};
 
   ws.onclose = () => {
+    resetTurnState();
     if (modeSwitching) {
       modeSwitching = false;
       connectWebSocket();
@@ -141,9 +142,18 @@ function handleServerMessage(evt) {
     currentUserBubble = null;
     setState(STATE.IDLE);
 
+  } else if (msg.type === 'session_reset') {
+    // 後端 Live session 重置（例如 1007 自動恢復）：停止麥克風與播放、清狀態，
+    // 不送 end_of_speech 給新 session，使用者可直接再按 PTT 說話。
+    // 免持模式下 WS 未斷線，ws.onopen 不會再跑，需主動重啟錄音。
+    resetTurnState();
+    if (handsfreeEnabled && ws && ws.readyState === WebSocket.OPEN) {
+      startHandsfreeRecording();
+    }
+
   } else if (msg.type === 'error') {
+    resetTurnState();
     showError(msg.message || '語音服務發生錯誤');
-    setState(STATE.IDLE);
   }
 }
 
@@ -435,6 +445,17 @@ function releaseMic() {
     try { audioStreamer.stop(); } catch { /* 已在失敗路徑上，盡力釋放即可 */ }
     audioStreamer = null;
   }
+}
+
+// 收到 session_reset / error 或 ws.onclose 時統一清理進行中的錄音、播放與氣泡狀態，
+// 避免麥克風在沒有 activity_start 的狀態下繼續往新 session 送 PCM。
+function resetTurnState() {
+  releaseMic();
+  if (audioPlayer) audioPlayer.interrupt();
+  currentUserBubble = null;
+  currentAiBubble = null;
+  aiTextAccum = [];
+  setState(STATE.IDLE);
 }
 
 // 麥克風啟動失敗：顯示真正的錯誤，並回報伺服器寫進 Cloud Run log。

@@ -91,7 +91,10 @@ def test_config_has_transcriptions_and_audio_modality():
 @pytest.mark.asyncio
 async def test_audio_bytes_forwarded_as_pcm():
     session = FakeLiveSession()
-    ws = FakeBrowserWS([_audio_event(b"\x01\x02")])
+    ws = FakeBrowserWS([
+        _text_event({"type": "start_of_speech"}),
+        _audio_event(b"\x01\x02"),
+    ])
     await browser_to_gemini(ws, session, {"handsfree": False, "interrupted": False})
 
     audio_calls = [
@@ -145,6 +148,85 @@ async def test_handsfree_ignores_activity_events():
     await browser_to_gemini(ws, session, {"handsfree": True, "interrupted": False})
 
     rt_calls = session.calls_named("send_realtime_input")
+    assert all("activity_start" not in k and "activity_end" not in k for k in rt_calls)
+
+
+@pytest.mark.asyncio
+async def test_ptt_drops_audio_before_start_of_speech():
+    """PTT 模式未送 start_of_speech 前的音訊必須靜默丟棄，避免觸發 1007。"""
+    session = FakeLiveSession()
+    ws = FakeBrowserWS([_audio_event(b"\x01\x02"), _audio_event(b"\x03\x04")])
+    await browser_to_gemini(ws, session, {"handsfree": False, "interrupted": False})
+
+    assert session.calls_named("send_realtime_input") == []
+
+
+@pytest.mark.asyncio
+async def test_ptt_double_start_of_speech_sends_single_activity_start(caplog):
+    """PTT 連續兩次 start_of_speech 只送一次 activity_start，第二次記 warning 並忽略。"""
+    session = FakeLiveSession()
+    ws = FakeBrowserWS([
+        _text_event({"type": "start_of_speech"}),
+        _text_event({"type": "start_of_speech"}),
+    ])
+    with caplog.at_level(logging.WARNING, logger="services.voice_live"):
+        await browser_to_gemini(ws, session, {"handsfree": False, "interrupted": False})
+
+    starts = [
+        k for k in session.calls_named("send_realtime_input")
+        if isinstance(k.get("activity_start"), live_types.ActivityStart)
+    ]
+    assert len(starts) == 1
+    assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ptt_end_of_speech_without_start_sends_nothing():
+    """PTT 沒有 open activity 時收到 end_of_speech 必須忽略，不可送 activity_end。"""
+    session = FakeLiveSession()
+    ws = FakeBrowserWS([_text_event({"type": "end_of_speech"})])
+    await browser_to_gemini(ws, session, {"handsfree": False, "interrupted": False})
+
+    assert session.calls_named("send_realtime_input") == []
+
+
+@pytest.mark.asyncio
+async def test_ptt_normal_start_audio_end_order_and_drops_trailing_audio():
+    """PTT 正常流程依序送出 activity_start -> audio -> activity_end，結束後殘留音訊丟棄。"""
+    session = FakeLiveSession()
+    state = {"handsfree": False, "interrupted": False}
+    ws = FakeBrowserWS([
+        _text_event({"type": "start_of_speech"}),
+        _audio_event(b"\x01\x02"),
+        _text_event({"type": "end_of_speech"}),
+        _audio_event(b"\x03\x04"),
+    ])
+    await browser_to_gemini(ws, session, state)
+
+    rt_calls = session.calls_named("send_realtime_input")
+    assert len(rt_calls) == 3
+    assert isinstance(rt_calls[0].get("activity_start"), live_types.ActivityStart)
+    assert rt_calls[1]["audio"].data == b"\x01\x02"
+    assert isinstance(rt_calls[2].get("activity_end"), live_types.ActivityEnd)
+    assert state.get("activity_open") is False
+
+
+@pytest.mark.asyncio
+async def test_handsfree_forwards_audio_and_never_sends_activity_signals():
+    """免持模式直接轉送音訊（不需要 start_of_speech），且永遠不送 activity 信號。"""
+    session = FakeLiveSession()
+    state = {"handsfree": True, "interrupted": False, "activity_open": False}
+    ws = FakeBrowserWS([
+        _text_event({"type": "start_of_speech"}),
+        _audio_event(b"\xaa\xbb"),
+        _text_event({"type": "end_of_speech"}),
+        _audio_event(b"\xcc\xdd"),
+    ])
+    await browser_to_gemini(ws, session, state)
+
+    rt_calls = session.calls_named("send_realtime_input")
+    assert len(rt_calls) == 2
+    assert [k["audio"].data for k in rt_calls] == [b"\xaa\xbb", b"\xcc\xdd"]
     assert all("activity_start" not in k and "activity_end" not in k for k in rt_calls)
 
 
@@ -600,4 +682,29 @@ def test_liff_mic_errors_are_reported_not_swallowed():
     assert "reportMicError(e, 'handsfree')" in js
     assert "NotAllowedError" in js
     assert "type: 'client_error'" in js
+
+
+def test_liff_handles_session_reset_and_cleans_up_mic():
+    """voice.js 必須處理 session_reset，並在 session_reset / error / onclose 時釋放麥克風與重置狀態。"""
+    js = (Path(__file__).resolve().parent.parent / "static/liff/voice.js").read_text(encoding="utf-8")
+    assert "msg.type === 'session_reset'" in js
+    assert "resetTurnState" in js
+    html = (Path(__file__).resolve().parent.parent / "static/liff/index.html").read_text(encoding="utf-8")
+    assert "/static/liff/voice.js?v=4" not in html
+
+
+def test_liff_session_reset_restarts_handsfree_recording():
+    """session_reset 時 WS 未斷線，免持模式在 resetTurnState() 後必須重啟錄音；error 分支則不可重啟。"""
+    js = (Path(__file__).resolve().parent.parent / "static/liff/voice.js").read_text(encoding="utf-8")
+    start = js.index("msg.type === 'session_reset'")
+    err_start = js.index("msg.type === 'error'", start)
+    err_end = js.index("\n}", err_start)
+
+    reset_branch = js[start:err_start]
+    error_branch = js[err_start:err_end]
+
+    assert "resetTurnState()" in reset_branch
+    assert "handsfreeEnabled" in reset_branch
+    assert "startHandsfreeRecording()" in reset_branch
+    assert "startHandsfreeRecording()" not in error_branch
 
