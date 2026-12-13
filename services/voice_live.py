@@ -24,6 +24,11 @@ logger = logging.getLogger(__name__)
 # 環境變數覆寫），讓既有呼叫端 voice_live.VOICE_MODEL 不用改。
 VOICE_NAME = "Aoede"
 
+# 1007 等中途斷線自動恢復保護：連續快速失敗達上限就停止重連並通知前端
+MAX_QUICK_RECOVERIES = 3
+QUICK_FAILURE_WINDOW_SECONDS = 30.0
+RECOVERY_BACKOFF_SECONDS = 0.5
+
 
 def build_voice_tools() -> list:
     """語音助手可用的工具：Google Search grounding + 附近地點查詢。
@@ -215,6 +220,8 @@ async def browser_to_gemini(websocket, session, state: dict) -> None:
             if data.get("type") == "websocket.disconnect":
                 break
             if data.get("bytes"):
+                if not state.get("handsfree") and not state.get("activity_open"):
+                    continue
                 await session.send_realtime_input(
                     audio=live_types.Blob(data=data["bytes"], mime_type="audio/pcm;rate=16000")
                 )
@@ -224,15 +231,21 @@ async def browser_to_gemini(websocket, session, state: dict) -> None:
                 if etype == "start_of_speech":
                     # PTT 按下：顯式標記說話開始（自動 VAD 已停用）
                     if not state.get("handsfree"):
-                        await session.send_realtime_input(
-                            activity_start=live_types.ActivityStart()
-                        )
+                        if state.get("activity_open"):
+                            logger.warning("PTT start_of_speech ignored: activity already open")
+                        else:
+                            await session.send_realtime_input(
+                                activity_start=live_types.ActivityStart()
+                            )
+                            state["activity_open"] = True
                 elif etype == "end_of_speech":
                     # PTT 放開：顯式標記說話結束。免持模式交給自動 VAD，不可送 activity。
                     if not state.get("handsfree"):
-                        await session.send_realtime_input(
-                            activity_end=live_types.ActivityEnd()
-                        )
+                        if state.get("activity_open"):
+                            await session.send_realtime_input(
+                                activity_end=live_types.ActivityEnd()
+                            )
+                            state["activity_open"] = False
                 elif etype == "text":
                     # 文字輸入 fallback：對話中一律用 send_realtime_input
                     text = (event.get("text") or "").strip()
@@ -255,6 +268,8 @@ async def browser_to_gemini(websocket, session, state: dict) -> None:
         # 往 session 送資料失敗 = session 已不可用，其 resume handle 不可再用
         state["session_failed"] = True
         logger.error(f"browser_to_gemini error: {e}", exc_info=True)
+    finally:
+        state["activity_open"] = False
 
 
 async def gemini_to_browser(
@@ -364,14 +379,9 @@ async def gemini_to_browser(
         # 伺服器在 receive 階段殺掉 session（例如 1007 Precondition check failed）。
         # 注意：使用者正常掛斷時本函式是被 cancel，拋的是 CancelledError
         # （BaseException），不會走到這裡，所以不會被誤判成失敗。
+        # 不在這裡直接送 error 給瀏覽器，交由 run_relay_with_resumption 決定自動重連或回報錯誤。
         state["session_failed"] = True
         logger.error(f"gemini_to_browser error: {e}", exc_info=True)
-        try:
-            await websocket.send_text(
-                json.dumps({"type": "error", "message": "語音服務發生錯誤"})
-            )
-        except Exception:
-            pass
 
 
 async def run_relay_with_resumption(
@@ -384,8 +394,9 @@ async def run_relay_with_resumption(
     push_fn: Optional[Callable[[str, str], Awaitable[None]]] = None,
     tool_handler: Optional[Callable[[str, dict], Awaitable[dict]]] = None,
     now: Callable[[], float] = time.time,
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> None:
-    """建立 Live 連線並雙向 relay，處理 GoAway 重連與 resume handle 的保存／作廢。
+    """建立 Live 連線並雙向 relay，處理 GoAway 重連、1007 自動恢復與 resume handle 的保存／作廢。
 
     connect(resume_handle) 回傳 async context manager（即 client.aio.live.connect）。
     handle_store 是 {user_id: {"handle", "ts"}}，供瀏覽器 15 分鐘內重連接回對話。
@@ -395,45 +406,87 @@ async def run_relay_with_resumption(
     handle，全部 1011，使用者被鎖到 TTL 過期。因此：
     - 以錯誤結束的 session，其 handle 不保存，已存的一併作廢
     - 帶 handle 連不上時，丟掉 handle 不帶 handle 重試一次（只重試一次）
+    - 已連上的 session 中途失敗時，送 session_reset 並以全新 session 重連，
+      連續快速失敗（存活 < 30 秒）達上限則送 error 結束。
     """
-    while True:
-        state.pop("session_failed", None)
-        used_handle = state.get("resume_handle")
-        connected = False
-        try:
-            async with connect(used_handle) as session:
-                connected = True
-                t1 = asyncio.create_task(browser_to_gemini(websocket, session, state))
-                t2 = asyncio.create_task(gemini_to_browser(
-                    websocket, session, state, push_fn, tool_handler=tool_handler))
-                done, pending = await asyncio.wait(
-                    [t1, t2], return_when=asyncio.FIRST_COMPLETED)
-                for task in pending:
-                    task.cancel()
+    quick_failures = 0
+    try:
+        while True:
+            state.pop("session_failed", None)
+            state["activity_open"] = False
+            used_handle = state.get("resume_handle")
+            connected = False
+            connected_at = 0.0
+            try:
+                async with connect(used_handle) as session:
+                    connected = True
+                    connected_at = now()
+                    t1 = asyncio.create_task(browser_to_gemini(websocket, session, state))
+                    t2 = asyncio.create_task(gemini_to_browser(
+                        websocket, session, state, push_fn, tool_handler=tool_handler))
+                    done, pending = await asyncio.wait(
+                        [t1, t2], return_when=asyncio.FIRST_COMPLETED)
+                    for task in pending:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+            except Exception:
+                # 連線層級失敗：不管原因，這個 handle 都不該再被用
+                state.pop("resume_handle", None)
+                handle_store.pop(user_id, None)
+                if not connected and used_handle:
+                    logger.warning(
+                        f"Voice Live connect failed with resume handle — "
+                        f"discarding handle and retrying fresh for {user_id}"
+                    )
+                    continue
+                raise
+
+            state["activity_open"] = False
+            lived = now() - connected_at
+
+            if state.get("session_failed"):
+                state.pop("resume_handle", None)
+                handle_store.pop(user_id, None)
+                if lived >= QUICK_FAILURE_WINDOW_SECONDS:
+                    quick_failures = 0
+                else:
+                    quick_failures += 1
+                if quick_failures >= MAX_QUICK_RECOVERIES:
+                    logger.warning(
+                        f"Voice Live reached {quick_failures} consecutive quick failures — "
+                        f"ending relay for {user_id}"
+                    )
                     try:
-                        await task
-                    except asyncio.CancelledError:
+                        await websocket.send_text(
+                            json.dumps({"type": "error", "message": "語音服務發生錯誤"})
+                        )
+                    except Exception:
                         pass
-        except Exception:
-            # 連線層級失敗：不管原因，這個 handle 都不該再被用
-            state.pop("resume_handle", None)
-            handle_store.pop(user_id, None)
-            if not connected and used_handle:
+                    break
                 logger.warning(
-                    f"Voice Live connect failed with resume handle — "
-                    f"discarding handle and retrying fresh for {user_id}"
+                    f"Voice Live session failed after {lived:.1f}s — "
+                    f"resetting and reconnecting fresh for {user_id} "
+                    f"(quick_failures={quick_failures}/{MAX_QUICK_RECOVERIES})"
                 )
+                try:
+                    await websocket.send_text(json.dumps({"type": "session_reset"}))
+                except Exception:
+                    break
+                await sleep(RECOVERY_BACKOFF_SECONDS)
                 continue
-            raise
+            elif state.get("resume_handle"):
+                # 保存 handle，瀏覽器斷線重連（TTL 內）也能接回對話
+                handle_store[user_id] = {"handle": state["resume_handle"], "ts": now()}
 
-        if state.get("session_failed"):
-            state.pop("resume_handle", None)
-            handle_store.pop(user_id, None)
-        elif state.get("resume_handle"):
-            # 保存 handle，瀏覽器斷線重連（TTL 內）也能接回對話
-            handle_store[user_id] = {"handle": state["resume_handle"], "ts": now()}
+            if lived >= QUICK_FAILURE_WINDOW_SECONDS:
+                quick_failures = 0
 
-        if state.pop("go_away", False):
-            logger.info(f"Voice Live GoAway — reconnecting Gemini for {user_id}")
-            continue
-        break
+            if state.pop("go_away", False):
+                logger.info(f"Voice Live GoAway — reconnecting Gemini for {user_id}")
+                continue
+            break
+    finally:
+        state["activity_open"] = False
